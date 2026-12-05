@@ -1,6 +1,6 @@
 [package]
 name = "usage-bar"
-version = "0.1.15"
+version = "0.1.16"
 description = "Codex CLI and Claude Code usage in the macOS menu bar"
 edition = "2024"
 
