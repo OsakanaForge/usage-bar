@@ -14,7 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{
-    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder,
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
@@ -130,8 +130,9 @@ struct UsageSnapshot {
 #[derive(Default)]
 struct MonitorState {
     latest: Option<UsageSnapshot>,
-    last_error: Option<String>,
+    fetch_outcome: FetchOutcome,
     refreshing: bool,
+    label_mode: LabelMode,
     display_mode: DisplayMode,
     refresh_interval_seconds: u64,
     codex_threshold: u8,
@@ -147,6 +148,89 @@ struct MonitorState {
 }
 
 type SharedState = Arc<Mutex<MonitorState>>;
+
+/// 直近の取得結果。取得中も前回の結果を保持し、表示側で「取得中」を優先する。
+#[derive(Clone, Debug, Default, PartialEq)]
+enum FetchOutcome {
+    #[default]
+    NotYet,
+    Succeeded,
+    /// 一部のサービスだけ取得できなかった。取得できなかった理由を持つ。
+    Partial(String),
+    /// 有効なサービスをすべて取得できなかった。
+    Failed(String),
+}
+
+impl FetchOutcome {
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Partial(error) | Self::Failed(error) => Some(error),
+            Self::NotYet | Self::Succeeded => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum FetchLevel {
+    Ok,
+    Warning,
+    Error,
+    Pending,
+}
+
+/// 設定画面に出す取得状態。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchStatus {
+    level: FetchLevel,
+    message: String,
+    /// 正常に取得できたときだけ、その時刻（epoch秒）を入れる。
+    fetched_at: Option<u64>,
+}
+
+fn fetch_status(state: &MonitorState) -> FetchStatus {
+    let pending = |message: &str| FetchStatus {
+        level: FetchLevel::Pending,
+        message: message.to_string(),
+        fetched_at: None,
+    };
+    if !state.codex_enabled && !state.claude_enabled {
+        return pending("監視するサービスがすべてオフになっています");
+    }
+    if state.refreshing {
+        return pending("使用量を取得しています…");
+    }
+    match &state.fetch_outcome {
+        FetchOutcome::NotYet => pending("まだ使用量を取得していません"),
+        FetchOutcome::Succeeded => FetchStatus {
+            level: FetchLevel::Ok,
+            message: "正常にデータを取得できています".to_string(),
+            fetched_at: state.latest.as_ref().map(|snapshot| snapshot.fetched_at),
+        },
+        FetchOutcome::Partial(error) => FetchStatus {
+            level: FetchLevel::Warning,
+            message: format!("一部のサービスを取得できませんでした: {error}"),
+            fetched_at: None,
+        },
+        FetchOutcome::Failed(error) => FetchStatus {
+            level: FetchLevel::Error,
+            message: format!("データを取得できませんでした: {error}"),
+            fetched_at: None,
+        },
+    }
+}
+
+/// メニューバーでサービスを示す方法。
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum LabelMode {
+    /// 「Codex」「Claude」の文字。
+    #[default]
+    Text,
+    /// 頭文字のバッジ。公式ロゴは商標ガイドライン上、許諾なしに使えないため自作する。
+    Icon,
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +253,7 @@ fn normalize_refresh_interval(seconds: u64) -> u64 {
 #[serde(default)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
+    label_mode: LabelMode,
     display_mode: DisplayMode,
     refresh_interval_seconds: u64,
     codex_threshold: u8,
@@ -190,6 +275,7 @@ struct UpdateCheckResult {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            label_mode: LabelMode::Text,
             display_mode: DisplayMode::Number,
             refresh_interval_seconds: 5 * 60,
             codex_threshold: 0,
@@ -235,6 +321,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             set_settings,
+            get_fetch_status,
             get_app_version,
             check_for_update_now
         ])
@@ -258,6 +345,7 @@ fn main() {
             let _ = remove_owned_statusline_registration();
             let state = Arc::new(Mutex::new(MonitorState {
                 latest: load_cache(),
+                label_mode: settings.label_mode,
                 display_mode: settings.display_mode,
                 refresh_interval_seconds: settings.refresh_interval_seconds,
                 codex_threshold: settings.codex_threshold,
@@ -348,7 +436,6 @@ fn refresh(app: AppHandle) {
             return;
         }
         current.refreshing = true;
-        current.last_error = None;
         (current.codex_enabled, current.claude_enabled)
     };
     update_tray(&app, &state);
@@ -372,13 +459,16 @@ fn refresh(app: AppHandle) {
                     }
                     save_cache(&snapshot);
                     current.latest = Some(snapshot);
-                    current.last_error = warning;
+                    current.fetch_outcome = match warning {
+                        Some(warning) => FetchOutcome::Partial(warning),
+                        None => FetchOutcome::Succeeded,
+                    };
                     let mut notifications = remaining_notifications(&mut current);
                     notifications.extend(reset_notifications(&mut current));
                     notifications
                 }
                 Err(error) => {
-                    current.last_error = Some(error);
+                    current.fetch_outcome = FetchOutcome::Failed(error);
                     Vec::new()
                 }
             }
@@ -1026,38 +1116,41 @@ fn update_tray(app: &AppHandle, state: &SharedState) {
         .as_ref()
         .and_then(|value| value.claude_usage.as_ref())
         .map(|usage| usage.five_hour.remaining_percent());
-    let title = if snapshot.refreshing && snapshot.latest.is_none() {
-        "Usage ...".to_string()
-    } else {
-        let mut parts = Vec::new();
-        if let Some(remaining) = codex_remaining {
-            parts.push(format!("Codex {remaining}%"));
-        }
-        if let Some(remaining) = claude_remaining {
-            parts.push(format!("Claude {remaining}%"));
-        }
-        if parts.is_empty() {
+    let entries = [
+        (Service::Codex, codex_remaining),
+        (Service::Claude, claude_remaining),
+    ]
+    .into_iter()
+    .filter_map(|(service, remaining)| {
+        remaining.map(|remaining| MenuBarEntry { service, remaining })
+    })
+    .collect::<Vec<_>>();
+    // 取得前や取得失敗で値がないとき、数字表示は「Usage ...」などの文字で状態を示す。
+    let show_title = uses_native_title(snapshot.label_mode, snapshot.display_mode)
+        || (snapshot.display_mode == DisplayMode::Number && entries.is_empty());
+    if show_title {
+        let title = if snapshot.refreshing && snapshot.latest.is_none() {
+            "Usage ...".to_string()
+        } else if entries.is_empty() {
             "Usage ?".to_string()
         } else {
-            parts.join(" · ")
-        }
-    };
-    match snapshot.display_mode {
-        DisplayMode::Number => {
-            let _ = tray.set_icon(None);
-            let _ = tray.set_title(Some(&title));
-        }
-        DisplayMode::Circle => {
-            let _ = tray.set_title(Some(""));
-            let entries = [("Codex", codex_remaining), ("Claude", claude_remaining)]
-                .into_iter()
-                .filter_map(|(label, remaining)| remaining.map(|remaining| (label, remaining)))
-                .collect::<Vec<_>>();
-            let _ = tray.set_icon(Some(circle_icon(&entries)));
-            let _ = tray.set_icon_as_template(true);
-        }
+            entries
+                .iter()
+                .map(|entry| format!("{} {}%", entry.service.name(), entry.remaining))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let _ = tray.set_icon(None);
+        let _ = tray.set_title(Some(&title));
+    } else {
+        let segments = menu_bar_segments(&entries, snapshot.label_mode, snapshot.display_mode);
+        let _ = tray.set_title(Some(""));
+        let _ = tray.set_icon(Some(tray_image(&segments)));
+        let _ = tray.set_icon_as_template(true);
     }
+    let status = fetch_status(&snapshot);
     drop(snapshot);
+    let _ = app.emit("fetch-status", status);
 
     if let Ok(menu) = build_menu(app, state) {
         let _ = tray.set_menu(Some(menu));
@@ -1112,7 +1205,8 @@ fn build_menu(app: &AppHandle, state: &SharedState) -> tauri::Result<Menu<tauri:
         items.push(Box::new(disabled_item(app, "残量: 不明")?));
     }
 
-    if let Some(error) = &state.last_error {
+    // 取得中は前回の失敗を出さない（各サービスの欄に「更新中...」が出る）。
+    if let Some(error) = state.fetch_outcome.error().filter(|_| !state.refreshing) {
         items.push(Box::new(PredefinedMenuItem::separator(app)?));
         items.push(Box::new(disabled_item(app, &format!("更新失敗: {error}"))?));
     }
@@ -1215,7 +1309,7 @@ fn show_settings_window(app: &AppHandle) {
     }
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
         .title("UsageBar設定")
-        .inner_size(470.0, 720.0)
+        .inner_size(470.0, 780.0)
         .resizable(false)
         .center()
         .build();
@@ -1252,6 +1346,7 @@ async fn check_for_update_now(app: AppHandle) -> Result<UpdateCheckResult, Strin
 fn get_settings(app: AppHandle, state: tauri::State<'_, SharedState>) -> Settings {
     let current = state.lock().expect("monitor state lock poisoned");
     Settings {
+        label_mode: current.label_mode,
         display_mode: current.display_mode,
         refresh_interval_seconds: current.refresh_interval_seconds,
         codex_threshold: current.codex_threshold,
@@ -1262,6 +1357,11 @@ fn get_settings(app: AppHandle, state: tauri::State<'_, SharedState>) -> Setting
         claude_enabled: current.claude_enabled,
         launch_at_login: launch_at_login_enabled(&app),
     }
+}
+
+#[tauri::command]
+fn get_fetch_status(state: tauri::State<'_, SharedState>) -> FetchStatus {
+    fetch_status(&state.lock().expect("monitor state lock poisoned"))
 }
 
 #[tauri::command]
@@ -1283,6 +1383,7 @@ fn set_settings(
         let notification_rules_changed = current.codex_threshold != settings.codex_threshold
             || current.claude_threshold != settings.claude_threshold
             || current.remaining_notifications_enabled != settings.remaining_notifications_enabled;
+        current.label_mode = settings.label_mode;
         current.display_mode = settings.display_mode;
         current.refresh_interval_seconds = settings.refresh_interval_seconds;
         if current.codex_threshold != settings.codex_threshold {
@@ -1330,51 +1431,196 @@ fn set_settings(
     Ok(())
 }
 
-/// 円表示アイコンの高さ（px）。メニューバーのアイコンは高さ18ptで表示されるため、Retina用に2倍で描く。
-const CIRCLE_ICON_HEIGHT: u32 = 36;
-const CIRCLE_ICON_SCALE: f64 = 2.0;
-/// ラベル文字と円の間隔（px）。円の描画枠にも左右4pxの余白がある。
-const CIRCLE_LABEL_GAP: f64 = 2.0;
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Service {
+    Codex,
+    Claude,
+}
 
-/// 数字表示の「Codex 85% · Claude 60%」と同じ並びで、数字の代わりに残量の円を描く。
-/// 文字と円を交互に並べるため、文字も含めて1枚のテンプレート画像にする。
-fn circle_icon(entries: &[(&str, u8)]) -> Image<'static> {
-    let height = CIRCLE_ICON_HEIGHT;
-    let font = tray_text::menu_bar_font(CIRCLE_ICON_SCALE);
+impl Service {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+        }
+    }
 
-    let mut labels = Vec::new();
+    /// 頭文字バッジの文字。どちらも「C」で始まるため、Claude Codeは「CC」にする。
+    fn badge(self) -> &'static str {
+        match self {
+            Self::Codex => "CX",
+            Self::Claude => "CC",
+        }
+    }
+}
+
+/// メニューバーに出す1サービス分の残量。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuBarEntry {
+    service: Service,
+    remaining: u8,
+}
+
+/// メニューバー画像の部品。左から順に並べて1枚の画像にする。
+#[derive(Clone, Debug, PartialEq)]
+enum Segment {
+    Text(String),
+    Badge(&'static str),
+    Ring(u8),
+    /// 横方向の余白（px）。
+    Space(f64),
+}
+
+/// メニューバー画像の高さ（px）。メニューバーのアイコンは高さ18ptで表示されるため、Retina用に2倍で描く。
+const TRAY_IMAGE_HEIGHT: u32 = 36;
+const TRAY_IMAGE_SCALE: f64 = 2.0;
+/// ラベルと円の間隔（px）。円の描画枠にも左右4pxの余白がある。
+const RING_LABEL_GAP: f64 = 2.0;
+/// ラベルと数字の間隔（px）。文字表示の半角スペースと同程度にする。
+const NUMBER_LABEL_GAP: f64 = 8.0;
+/// 頭文字バッジの寸法（px）。高さはメニューバーの文字より少し大きい13pt相当。
+const BADGE_HEIGHT: f64 = 26.0;
+const BADGE_RADIUS: f64 = 6.0;
+const BADGE_PADDING: f64 = 5.0;
+const BADGE_FONT_SIZE: f64 = 17.0;
+
+/// 文字ラベルと数字の組み合わせだけは、メニューバー標準の文字表示で足りる。
+fn uses_native_title(label_mode: LabelMode, display_mode: DisplayMode) -> bool {
+    matches!(
+        (label_mode, display_mode),
+        (LabelMode::Text, DisplayMode::Number)
+    )
+}
+
+/// 「Codex 85% · Claude 60%」と同じ並びで、ラベルと残量を設定に合わせた部品に置き換える。
+fn menu_bar_segments(
+    entries: &[MenuBarEntry],
+    label_mode: LabelMode,
+    display_mode: DisplayMode,
+) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            segments.push(Segment::Text(" · ".into()));
+        }
+        segments.push(match label_mode {
+            LabelMode::Text => Segment::Text(entry.service.name().into()),
+            LabelMode::Icon => Segment::Badge(entry.service.badge()),
+        });
+        match display_mode {
+            DisplayMode::Number => {
+                segments.push(Segment::Space(NUMBER_LABEL_GAP));
+                segments.push(Segment::Text(format!("{}%", entry.remaining)));
+            }
+            DisplayMode::Circle => {
+                segments.push(Segment::Space(RING_LABEL_GAP));
+                segments.push(Segment::Ring(entry.remaining));
+            }
+        }
+    }
+    segments
+}
+
+/// 部品を左から並べ、1枚のテンプレート画像にする。部品がなければ空の円を1つ描く。
+fn tray_image(segments: &[Segment]) -> Image<'static> {
+    if segments.is_empty() {
+        return tray_image(&[Segment::Ring(0)]);
+    }
+    let height = TRAY_IMAGE_HEIGHT;
+    let text_font = tray_text::menu_bar_font(TRAY_IMAGE_SCALE);
+    let badge_font = tray_text::badge_font(BADGE_FONT_SIZE);
+
+    let mut texts = Vec::new();
+    let mut badges = Vec::new();
+    let mut badge_letters = Vec::new();
     let mut rings = Vec::new();
     let mut x = 0.0;
-    for (index, (label, remaining)) in entries.iter().enumerate() {
-        let text = if index == 0 {
-            (*label).to_string()
-        } else {
-            format!(" · {label}")
-        };
-        if let Some(line) = font.as_ref().and_then(|font| font.line(&text)) {
-            let width = line.width();
-            labels.push((x, line));
-            x += width + CIRCLE_LABEL_GAP;
+    for segment in segments {
+        match segment {
+            Segment::Text(text) => {
+                if let Some(line) = text_font.as_ref().and_then(|font| font.line(text)) {
+                    let width = line.width();
+                    texts.push((x, line));
+                    x += width;
+                }
+            }
+            Segment::Badge(letters) => {
+                let line = badge_font.as_ref().and_then(|font| font.line(letters));
+                let letters_width = line.as_ref().map_or(0.0, |line| line.width());
+                let origin_x = x.round();
+                let badge_width = (letters_width + 2.0 * BADGE_PADDING).round();
+                if let Some(line) = line {
+                    badge_letters.push((origin_x + (badge_width - letters_width) / 2.0, line));
+                }
+                badges.push((origin_x, badge_width));
+                x = origin_x + badge_width;
+            }
+            Segment::Ring(remaining) => {
+                rings.push((x.round() as u32, *remaining));
+                x = x.round() + f64::from(height);
+            }
+            Segment::Space(width) => x += width,
         }
-        rings.push((x.round() as u32, *remaining));
-        x = x.round() + f64::from(height);
-    }
-    if rings.is_empty() {
-        rings.push((0, 0));
-        x = f64::from(height);
     }
 
-    let width = x.ceil() as u32;
+    let width = (x.ceil() as u32).max(1);
     let mut alpha = vec![0u8; (width * height) as usize];
-    if let Some(font) = font.as_ref() {
-        font.draw(&mut alpha, width, height, &labels);
+    if let Some(font) = text_font.as_ref() {
+        font.draw(&mut alpha, width, height, &texts);
     }
     for (origin_x, remaining) in rings {
         draw_ring(&mut alpha, width, origin_x, remaining);
     }
+    // 文字を別の画像に描き、その部分だけバッジの塗りを抜く。
+    let mut knockout = vec![0u8; alpha.len()];
+    if let Some(font) = badge_font.as_ref() {
+        font.draw(&mut knockout, width, height, &badge_letters);
+    }
+    for (origin_x, badge_width) in badges {
+        draw_badge(&mut alpha, &knockout, width, origin_x, badge_width);
+    }
 
     let rgba = alpha.into_iter().flat_map(|a| [0, 0, 0, a]).collect();
     Image::new_owned(rgba, width, height)
+}
+
+/// 左端が `origin_x`、幅が `badge_width` の角丸の箱を縦中央に塗る。`knockout` の濃さだけ塗りを抜く。
+fn draw_badge(alpha: &mut [u8], knockout: &[u8], width: u32, origin_x: f64, badge_width: f64) {
+    const SAMPLES: u32 = 4;
+    let top = (f64::from(TRAY_IMAGE_HEIGHT) - BADGE_HEIGHT) / 2.0;
+    let inside = |px: f64, py: f64| {
+        let in_box = (origin_x..=origin_x + badge_width).contains(&px)
+            && (top..=top + BADGE_HEIGHT).contains(&py);
+        // 角の円の中心へ寄せた点からの距離で、角の丸みを判定する。
+        let corner_x = px.clamp(
+            origin_x + BADGE_RADIUS,
+            origin_x + badge_width - BADGE_RADIUS,
+        );
+        let corner_y = py.clamp(top + BADGE_RADIUS, top + BADGE_HEIGHT - BADGE_RADIUS);
+        let (dx, dy) = (px - corner_x, py - corner_y);
+        in_box && dx * dx + dy * dy <= BADGE_RADIUS * BADGE_RADIUS
+    };
+
+    let first_x = origin_x.floor() as u32;
+    let last_x = ((origin_x + badge_width).ceil() as u32).min(width);
+    for y in 0..TRAY_IMAGE_HEIGHT {
+        for x in first_x..last_x {
+            let mut covered = 0u32;
+            for sample_y in 0..SAMPLES {
+                for sample_x in 0..SAMPLES {
+                    let px = f64::from(x) + (f64::from(sample_x) + 0.5) / f64::from(SAMPLES);
+                    let py = f64::from(y) + (f64::from(sample_y) + 0.5) / f64::from(SAMPLES);
+                    if inside(px, py) {
+                        covered += 1;
+                    }
+                }
+            }
+            let index = (y * width + x) as usize;
+            let fill = covered * 255 / (SAMPLES * SAMPLES);
+            let value = fill * (255 - u32::from(knockout[index])) / 255;
+            alpha[index] = alpha[index].max(value as u8);
+        }
+    }
 }
 
 /// 左端が `origin_x` の正方形の枠に、残量の割合だけ濃い円を描く。
@@ -1382,7 +1628,7 @@ fn draw_ring(alpha: &mut [u8], width: u32, origin_x: u32, remaining_percent: u8)
     const SAMPLES: u32 = 4;
     const INNER_RADIUS: f64 = 10.0;
     const OUTER_RADIUS: f64 = 14.0;
-    let size = CIRCLE_ICON_HEIGHT;
+    let size = TRAY_IMAGE_HEIGHT;
     let center_x = f64::from(origin_x) + f64::from(size) / 2.0;
     let center_y = f64::from(size) / 2.0;
     let progress = f64::from(remaining_percent.clamp(0, 100)) / 100.0;
@@ -1413,7 +1659,7 @@ fn draw_ring(alpha: &mut [u8], width: u32, origin_x: u32, remaining_percent: u8)
     }
 }
 
-/// メニューバーと同じシステムフォントで、ラベル文字をアルファのみのビットマップへ描く。
+/// システムフォントで、ラベル文字をアルファのみのビットマップへ描く。
 #[cfg(target_os = "macos")]
 mod tray_text {
     use objc2_core_foundation::{
@@ -1450,6 +1696,15 @@ mod tray_text {
                 default_size * scale,
                 None,
             )?
+        };
+        Some(MenuBarFont { font })
+    }
+
+    /// 頭文字バッジ用の太字のシステムフォント。`size` はpx単位。
+    pub fn badge_font(size: f64) -> Option<MenuBarFont> {
+        // SAFETY: 引数はすべて有効な値で、言語指定なし（None）はシステム既定を意味する。
+        let font = unsafe {
+            CTFont::new_ui_font_for_language(CTFontUIFontType::EmphasizedSystem, size, None)?
         };
         Some(MenuBarFont { font })
     }
@@ -1517,7 +1772,7 @@ mod tray_text {
     }
 }
 
-/// macOS以外ではラベル文字を描かず、円だけを並べる。
+/// macOS以外ではラベル文字を描かず、円とバッジの箱だけを並べる。
 #[cfg(not(target_os = "macos"))]
 mod tray_text {
     pub struct MenuBarFont;
@@ -1530,6 +1785,10 @@ mod tray_text {
     }
 
     pub fn menu_bar_font(_scale: f64) -> Option<MenuBarFont> {
+        None
+    }
+
+    pub fn badge_font(_size: f64) -> Option<MenuBarFont> {
         None
     }
 
@@ -1815,22 +2074,159 @@ mod tests {
         icon.rgba()[((y * icon.width() + x) * 4 + 3) as usize]
     }
 
+    const CODEX_50: MenuBarEntry = MenuBarEntry {
+        service: Service::Codex,
+        remaining: 50,
+    };
+    const CLAUDE_75: MenuBarEntry = MenuBarEntry {
+        service: Service::Claude,
+        remaining: 75,
+    };
+
     #[test]
-    fn circle_icon_without_services_is_a_single_empty_ring() {
-        let icon = circle_icon(&[]);
-        assert_eq!(icon.width(), CIRCLE_ICON_HEIGHT);
-        assert_eq!(icon.height(), CIRCLE_ICON_HEIGHT);
+    fn only_text_labels_with_numbers_use_the_native_title() {
+        assert!(uses_native_title(LabelMode::Text, DisplayMode::Number));
+        assert!(!uses_native_title(LabelMode::Text, DisplayMode::Circle));
+        assert!(!uses_native_title(LabelMode::Icon, DisplayMode::Number));
+        assert!(!uses_native_title(LabelMode::Icon, DisplayMode::Circle));
+    }
+
+    #[test]
+    fn text_labels_with_circles_put_each_name_before_its_ring() {
+        let segments =
+            menu_bar_segments(&[CODEX_50, CLAUDE_75], LabelMode::Text, DisplayMode::Circle);
+        assert_eq!(
+            segments,
+            vec![
+                Segment::Text("Codex".into()),
+                Segment::Space(RING_LABEL_GAP),
+                Segment::Ring(50),
+                Segment::Text(" · ".into()),
+                Segment::Text("Claude".into()),
+                Segment::Space(RING_LABEL_GAP),
+                Segment::Ring(75),
+            ]
+        );
+    }
+
+    #[test]
+    fn icon_labels_replace_each_name_with_its_badge() {
+        let segments =
+            menu_bar_segments(&[CODEX_50, CLAUDE_75], LabelMode::Icon, DisplayMode::Number);
+        assert_eq!(
+            segments,
+            vec![
+                Segment::Badge("CX"),
+                Segment::Space(NUMBER_LABEL_GAP),
+                Segment::Text("50%".into()),
+                Segment::Text(" · ".into()),
+                Segment::Badge("CC"),
+                Segment::Space(NUMBER_LABEL_GAP),
+                Segment::Text("75%".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn badge_is_a_filled_box_with_knocked_out_letters() {
+        let icon = tray_image(&[Segment::Badge("CX")]);
+        assert_eq!(icon.height(), TRAY_IMAGE_HEIGHT);
+        let middle = TRAY_IMAGE_HEIGHT / 2;
+
+        // 左端の縦中央は箱の塗り、上下の端は箱の外なので透明。
+        assert!(alpha_at(&icon, 1, middle) > 200);
+        assert_eq!(alpha_at(&icon, 1, 0), 0);
+        assert_eq!(alpha_at(&icon, 1, TRAY_IMAGE_HEIGHT - 1), 0);
+
+        // 文字の部分は塗りが抜けている（テンプレート画像では背景色に見える）。
+        let has_knockout = (BADGE_PADDING as u32..icon.width() - BADGE_PADDING as u32)
+            .any(|x| alpha_at(&icon, x, middle) < 100);
+        assert!(has_knockout, "badge letters must be knocked out");
+    }
+
+    #[test]
+    fn empty_menu_bar_image_is_a_single_empty_ring() {
+        let icon = tray_image(&menu_bar_segments(
+            &[],
+            LabelMode::Text,
+            DisplayMode::Circle,
+        ));
+        assert_eq!(icon.width(), TRAY_IMAGE_HEIGHT);
+        assert_eq!(icon.height(), TRAY_IMAGE_HEIGHT);
         assert_eq!(
             icon.rgba().len(),
             (icon.width() * icon.height() * 4) as usize
         );
     }
 
+    fn state_with(outcome: FetchOutcome) -> MonitorState {
+        MonitorState {
+            latest: Some(UsageSnapshot {
+                rate_limits: RateLimits::default(),
+                claude_usage: None,
+                fetched_at: 1_700_000_000,
+            }),
+            fetch_outcome: outcome,
+            codex_enabled: true,
+            claude_enabled: true,
+            ..MonitorState::default()
+        }
+    }
+
     #[test]
-    fn circle_icon_places_each_label_before_its_ring() {
-        let rings_only = 2 * CIRCLE_ICON_HEIGHT;
-        let icon = circle_icon(&[("Codex", 50), ("Claude", 75)]);
-        assert_eq!(icon.height(), CIRCLE_ICON_HEIGHT);
+    fn successful_fetch_reports_ok_with_the_fetch_time() {
+        let status = fetch_status(&state_with(FetchOutcome::Succeeded));
+        assert_eq!(status.level, FetchLevel::Ok);
+        assert_eq!(status.message, "正常にデータを取得できています");
+        assert_eq!(status.fetched_at, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn partial_fetch_reports_a_warning_with_the_reason() {
+        let status = fetch_status(&state_with(FetchOutcome::Partial(
+            "Claude: 未ログイン".into(),
+        )));
+        assert_eq!(status.level, FetchLevel::Warning);
+        assert!(status.message.contains("Claude: 未ログイン"));
+    }
+
+    #[test]
+    fn failed_fetch_reports_an_error_without_a_stale_time() {
+        let status = fetch_status(&state_with(FetchOutcome::Failed("timeout".into())));
+        assert_eq!(status.level, FetchLevel::Error);
+        assert!(status.message.contains("timeout"));
+        assert_eq!(status.fetched_at, None);
+    }
+
+    #[test]
+    fn fetch_status_while_refreshing_or_with_no_services_is_pending() {
+        let mut refreshing = state_with(FetchOutcome::Failed("timeout".into()));
+        refreshing.refreshing = true;
+        assert_eq!(fetch_status(&refreshing).level, FetchLevel::Pending);
+
+        let mut disabled = state_with(FetchOutcome::Succeeded);
+        disabled.codex_enabled = false;
+        disabled.claude_enabled = false;
+        assert_eq!(fetch_status(&disabled).level, FetchLevel::Pending);
+    }
+
+    #[test]
+    fn older_settings_default_to_text_labels() {
+        let settings: Settings = serde_json::from_str(r#"{"displayMode":"circle"}"#).unwrap();
+        assert_eq!(settings.label_mode, LabelMode::Text);
+        let icon: Settings = serde_json::from_str(r#"{"labelMode":"icon"}"#).unwrap();
+        assert_eq!(icon.label_mode, LabelMode::Icon);
+    }
+
+    #[test]
+    fn text_labels_with_circles_draw_names_before_rings() {
+        let rings_only = 2 * TRAY_IMAGE_HEIGHT;
+        let icon = tray_image(&menu_bar_segments(
+            &[CODEX_50, CLAUDE_75],
+            LabelMode::Text,
+            DisplayMode::Circle,
+        ));
+        assert_eq!(icon.height(), TRAY_IMAGE_HEIGHT);
         assert_eq!(
             icon.rgba().len(),
             (icon.width() * icon.height() * 4) as usize
@@ -1847,10 +2243,10 @@ mod tests {
         assert!(label_has_ink, "label text must be drawn");
 
         // 末尾は「Claude」の円。円の中心は透明で、円周には描画があること。
-        let center_x = icon.width() - CIRCLE_ICON_HEIGHT / 2;
-        let center_y = CIRCLE_ICON_HEIGHT / 2;
+        let center_x = icon.width() - TRAY_IMAGE_HEIGHT / 2;
+        let center_y = TRAY_IMAGE_HEIGHT / 2;
         assert_eq!(alpha_at(&icon, center_x, center_y), 0);
-        let ring_has_ink = (0..CIRCLE_ICON_HEIGHT / 2)
+        let ring_has_ink = (0..TRAY_IMAGE_HEIGHT / 2)
             .any(|offset| alpha_at(&icon, center_x, center_y - offset) > 0);
         assert!(ring_has_ink, "ring must be drawn");
     }

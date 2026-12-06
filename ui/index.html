@@ -66,6 +66,20 @@
         background: rgba(118, 118, 128, 0.18);
       }
 
+      .display-options {
+        display: grid;
+        gap: 8px;
+      }
+
+      .display-option {
+        display: grid;
+        grid-template-columns: 38px 1fr;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .option-name { color: #6e6e73; }
+
       .segment {
         min-height: 27px;
         border: 0;
@@ -167,9 +181,9 @@
 
       .update-button:disabled { opacity: 0.55; }
 
-      .source-note {
+      .fetch-status {
         display: flex;
-        align-items: center;
+        align-items: flex-start;
         gap: 8px;
         margin-top: 14px;
         padding: 11px 13px;
@@ -177,16 +191,35 @@
         color: #5f6368;
         background: rgba(255, 255, 255, 0.47);
         line-height: 1.4;
+        overflow-wrap: anywhere;
       }
 
       .status-dot {
         width: 8px;
         height: 8px;
         flex: 0 0 auto;
+        margin-top: 6px;
         border-radius: 50%;
+        background: #8e8e93;
+        box-shadow: 0 0 0 2px rgba(142, 142, 147, 0.15);
+      }
+
+      .fetch-status[data-level="ok"] .status-dot {
         background: #34c759;
         box-shadow: 0 0 0 2px rgba(52, 199, 89, 0.15);
       }
+
+      .fetch-status[data-level="warning"] .status-dot {
+        background: #ff9f0a;
+        box-shadow: 0 0 0 2px rgba(255, 159, 10, 0.15);
+      }
+
+      .fetch-status[data-level="error"] .status-dot {
+        background: #ff3b30;
+        box-shadow: 0 0 0 2px rgba(255, 59, 48, 0.15);
+      }
+
+      .fetched-at { color: #8e8e93; }
 
       footer {
         display: flex;
@@ -201,7 +234,7 @@
       @media (prefers-color-scheme: dark) {
         :root { color: #f5f5f7; background: #252525; }
         body { background: linear-gradient(180deg, #303030 0%, #252525 100%); }
-        .subtitle, #message, .source-note, .threshold-name, .threshold .unit, .version { color: #a9a9ae; }
+        .subtitle, #message, .fetch-status, .option-name, .threshold-name, .threshold .unit, .version { color: #a9a9ae; }
         .threshold input { border-color: rgba(255, 255, 255, 0.2); background: #4b4b4b; }
         .panel {
           border-color: rgba(255, 255, 255, 0.13);
@@ -212,7 +245,7 @@
         .segment[aria-pressed="true"] { background: #666; }
         select { border-color: rgba(255, 255, 255, 0.2); background: #4b4b4b; }
         .update-button { border-color: rgba(255, 255, 255, 0.2); background: #4b4b4b; }
-        .source-note { background: rgba(255, 255, 255, 0.055); }
+        .fetch-status { background: rgba(255, 255, 255, 0.055); }
       }
     </style>
   </head>
@@ -224,9 +257,21 @@
       <section class="panel" aria-label="一般設定">
         <div class="row">
           <span class="label">メニューバー表示</span>
-          <div class="segmented" role="group" aria-label="表示形式">
-            <button class="segment" type="button" data-mode="number" aria-pressed="true">数字</button>
-            <button class="segment" type="button" data-mode="circle" aria-pressed="false">サークル</button>
+          <div class="display-options">
+            <div class="display-option">
+              <span class="option-name">アプリ</span>
+              <div class="segmented" role="group" aria-label="アプリの表示">
+                <button class="segment" type="button" data-setting="labelMode" data-value="text" aria-pressed="true">テキスト</button>
+                <button class="segment" type="button" data-setting="labelMode" data-value="icon" aria-pressed="false">アイコン</button>
+              </div>
+            </div>
+            <div class="display-option">
+              <span class="option-name">残量</span>
+              <div class="segmented" role="group" aria-label="残量の表示">
+                <button class="segment" type="button" data-setting="displayMode" data-value="number" aria-pressed="true">数字</button>
+                <button class="segment" type="button" data-setting="displayMode" data-value="circle" aria-pressed="false">サークル</button>
+              </div>
+            </div>
           </div>
         </div>
         <div class="row">
@@ -300,9 +345,12 @@
         </div>
       </section>
 
-      <div class="source-note">
+      <div class="fetch-status" id="fetchStatus" data-level="pending" role="status">
         <span class="status-dot" aria-hidden="true"></span>
-        <span>Codex CLIとClaude Codeのログインを利用します。<br />APIキーは不要です。</span>
+        <span>
+          <span id="fetchMessage">取得状態を確認しています…</span>
+          <span class="fetched-at" id="fetchedAt"></span>
+        </span>
       </div>
 
       <footer>
@@ -312,6 +360,7 @@
 
     <script>
       const invoke = window.__TAURI__?.core?.invoke;
+      const listen = window.__TAURI__?.event?.listen;
       const segments = [...document.querySelectorAll(".segment")];
       const interval = document.querySelector("#refreshInterval");
       const codexThreshold = document.querySelector("#codexThreshold");
@@ -324,7 +373,10 @@
       const appVersion = document.querySelector("#appVersion");
       const checkUpdateButton = document.querySelector("#checkUpdate");
       const message = document.querySelector("#message");
-      let displayMode = "number";
+      const fetchStatus = document.querySelector("#fetchStatus");
+      const fetchMessage = document.querySelector("#fetchMessage");
+      const fetchedAt = document.querySelector("#fetchedAt");
+      const displaySettings = { labelMode: "text", displayMode: "number" };
       let settingsLoaded = false;
       let saveQueue = Promise.resolve();
       let pendingSaveCount = 0;
@@ -333,11 +385,20 @@
         return Math.min(100, Math.max(0, Math.round(Number(value) || 0)));
       }
 
-      function selectMode(mode) {
-        displayMode = mode;
+      function selectOption(setting, value) {
+        displaySettings[setting] = value;
         for (const segment of segments) {
-          segment.setAttribute("aria-pressed", String(segment.dataset.mode === mode));
+          if (segment.dataset.setting !== setting) continue;
+          segment.setAttribute("aria-pressed", String(segment.dataset.value === value));
         }
+      }
+
+      function renderFetchStatus(status) {
+        fetchStatus.dataset.level = status.level;
+        fetchMessage.textContent = status.message;
+        fetchedAt.textContent = status.fetchedAt
+          ? `（${new Date(status.fetchedAt * 1000).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}に取得）`
+          : "";
       }
 
       function syncThresholdAvailability() {
@@ -348,7 +409,7 @@
 
       function currentSettings() {
         return {
-          displayMode,
+          ...displaySettings,
           refreshIntervalSeconds: Number(interval.value),
           codexThreshold: clampThreshold(codexThreshold.value),
           claudeThreshold: clampThreshold(claudeThreshold.value),
@@ -390,8 +451,9 @@
 
       for (const segment of segments) {
         segment.addEventListener("click", () => {
-          if (displayMode === segment.dataset.mode) return;
-          selectMode(segment.dataset.mode);
+          const { setting, value } = segment.dataset;
+          if (displaySettings[setting] === value) return;
+          selectOption(setting, value);
           queueSettingsSave();
         });
       }
@@ -400,7 +462,8 @@
         if (!invoke) return;
         try {
           const settings = await invoke("get_settings");
-          selectMode(settings.displayMode);
+          selectOption("labelMode", settings.labelMode);
+          selectOption("displayMode", settings.displayMode);
           interval.value = String(settings.refreshIntervalSeconds);
           codexThreshold.value = String(settings.codexThreshold);
           claudeThreshold.value = String(settings.claudeThreshold);
@@ -468,9 +531,20 @@
         control.addEventListener("change", queueSettingsSave);
       }
 
+      async function loadFetchStatus() {
+        if (!invoke) return;
+        listen?.("fetch-status", (event) => renderFetchStatus(event.payload));
+        try {
+          renderFetchStatus(await invoke("get_fetch_status"));
+        } catch (error) {
+          renderFetchStatus({ level: "error", message: String(error), fetchedAt: null });
+        }
+      }
+
       syncThresholdAvailability();
       loadSettings();
       loadAppVersion();
+      loadFetchStatus();
     </script>
   </body>
 </html>
